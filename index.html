@@ -335,23 +335,38 @@ mk('2000000000103','Cola soft drink','Sample Drinks','sodas',N_(180,10.6,0,0,0,0
 
 /* ---------- data access ---------- */
 const norm=p=>p&&(p.code&&(S.cache[p.code]=p),p);
-async function jget(u){const r=await fetch(u,{headers:{Accept:'application/json'}});if(!r.ok)throw new Error(r.status);return r.json()}
-function goOffline(){if(!S.offline){S.offline=true;$('#offline').classList.add('on')}}
+async function jget(u,ms=9000){const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{const r=await fetch(u,{signal:c.signal});if(!r.ok)throw new Error('http '+r.status);return await r.json()}finally{clearTimeout(t)}}
+function goOffline(){S.offline=true;$('#offline').classList.add('on')}
+function goOnline(){S.offline=false;$('#offline').classList.remove('on')}
+/* scanners report the same product in different formats: UPC-A (12), EAN-13 (13, leading 0), UPC-E (6-8) */
+const chk=d=>{let s=0;[...d].reverse().forEach((n,i)=>s+=+n*(i%2?1:3));return String((10-s%10)%10)};
+function upcE2A(e){const ns=e.length>=7?e[0]:'0',d=e.length===8?e.slice(1,7):e.length===7?e.slice(1):e;if(d.length!==6||!/^[01]$/.test(ns))return null;const[a,b,c,x,y,l]=d;
+  const m='012'.includes(l)?a+b+l+'0000'+c+x+y:l==='3'?a+b+c+'00000'+x+y:l==='4'?a+b+c+x+'00000'+y:a+b+c+x+y+'0000'+l;const u=ns+m;return u+(e.length===8?e[7]:chk(u))}
+function variants(code){const v=[code];const add=x=>{if(x&&!v.includes(x))v.push(x)};
+  if(code.length===12)add('0'+code);if(code.length===13&&code[0]==='0')add(code.slice(1));
+  if(code.length>=6&&code.length<=8){const a=upcE2A(code);if(a){add(a);add('0'+a)}}
+  if(code.length<13&&code.length>8)add(code.padStart(13,'0'));return v}
 async function getProduct(code){
-  code=String(code).replace(/\D/g,'');if(!code)return null;
+  code=String(code).replace(/\D/g,'');S.lastErr=null;if(!code)return null;
   if(S.cache[code])return S.cache[code];
-  const d=DEMO.find(x=>x.code===code);
-  if(!S.offline){try{const j=await jget(`${API}/api/v2/product/${code}.json?fields=${FIELDS}`);if(j.status===1&&j.product)return norm({...j.product,code});if(!d)return null}catch(e){goOffline()}}
-  return d?norm(d):null;
+  const d=DEMO.find(x=>x.code===code);if(d)return norm(d);
+  let fails=0,tries=0;
+  for(const v of variants(code)){
+    for(let attempt=0;attempt<(tries===0?2:1);attempt++){tries++;
+      try{const j=await jget(`${API}/api/v2/product/${v}.json?fields=${FIELDS}`);goOnline();
+        if(j.status===1&&j.product){const p=norm({...j.product,code:j.product.code||v});S.cache[code]=p;return p}
+        break}catch(e){fails++}}
+  }
+  S.lastErr=fails===tries?'network':'missing';if(S.lastErr==='network')goOffline();return null;
 }
 async function search(q){
-  if(!S.offline){try{const j=await jget(`${API}/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=30&fields=${FIELDS}`);return(j.products||[]).filter(p=>p.code&&p.product_name).map(norm)}catch(e){goOffline()}}
+  try{const j=await jget(`${API}/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=30&fields=${FIELDS}`,15000);goOnline();return(j.products||[]).filter(p=>p.code&&p.product_name).map(norm)}catch(e){goOffline()}
   const t=q.toLowerCase().split(/\s+/);return DEMO.filter(p=>t.every(w=>(p.product_name+' '+p.brands+' '+p.categories_tags).toLowerCase().includes(w)));
 }
 async function alternatives(p){
   const cats=(p.categories_tags||[]).filter(c=>c.startsWith('en:'));const cat=cats[cats.length-1];if(!cat)return[];
   let pool=[];
-  if(!S.offline&&!p.sample){try{const j=await jget(`${API}/api/v2/search?categories_tags=${encodeURIComponent(cat)}&fields=${FIELDS}&page_size=40&sort_by=popularity_key`);pool=(j.products||[]).filter(x=>x.code&&x.product_name).map(norm)}catch(e){goOffline()}}
+  if(!p.sample){try{const j=await jget(`${API}/api/v2/search?categories_tags=${encodeURIComponent(cat)}&fields=${FIELDS}&page_size=40&sort_by=popularity_key`,15000);pool=(j.products||[]).filter(x=>x.code&&x.product_name).map(norm)}catch(e){}}
   if(!pool.length)pool=DEMO.filter(x=>x.categories_tags.includes(cat));
   const me=score(p).total??-1;
   return pool.filter(x=>x.code!==p.code).map(x=>({p:x,s:score(x).total})).filter(x=>x.s!=null&&x.s>me).sort((a,b)=>b.s-a.s).slice(0,8);
@@ -376,7 +391,8 @@ function factRows(N){
 async function openProduct(code,{fromScan}={}){
   const sh=$('#sheet'),b=$('#sbody');sh.classList.add('on');b.innerHTML='<div class="spin"></div>';
   const p=await getProduct(code);
-  if(!p){b.innerHTML=`<h2 style="margin-top:20px">Product not found</h2><p style="color:var(--mute)">Barcode ${esc(code)} isn't in the database yet. Check the number, or try searching by name.</p><button class="btn" data-x style="width:100%">Close</button>`;return}
+  if(!p){const net=S.lastErr==='network';b.innerHTML=`<h2 style="margin-top:20px">${net?'Couldn\'t reach the database':'Product not found'}</h2><p style="color:var(--mute)">${net?`The lookup for barcode <b>${esc(code)}</b> timed out or was blocked. Check your connection and try again.`:`Barcode <b>${esc(code)}</b> isn't in Open Food Facts yet. Try searching by name, or add it at <a href="https://world.openfoodfacts.org" style="color:inherit">openfoodfacts.org</a>.`}</p><div class="row"><button class="btn ghost" data-x style="flex:1">Close</button><button class="btn" id="retry" style="flex:1">${net?'Try again':'Search by name'}</button></div>`;
+    $('#retry').onclick=()=>{if(net)openProduct(code);else{closeSheet();go('search')}};return}
   addHist(p);
   const sc=score(p),b2=band(sc.total),fl=flags(p),saved=S.saved.some(x=>x.code===p.code);
   const tierC={high:'var(--pr)',mod:'var(--md)',low:'var(--gd)',none:'var(--ex)'},tierW={high:'High risk',mod:'Moderate',low:'Limited',none:'No risk'};
@@ -462,9 +478,9 @@ function closeScanner(){cancelAnimationFrame(loop);if(zx){try{zx.reset()}catch{}
 async function found(code){
   const now=Date.now();if(code===lastCode&&now-lastAt<2500)return;lastCode=code;lastAt=now;
   try{navigator.vibrate&&navigator.vibrate(60)}catch{}
-  if(mode==='single'){closeScanner();openProduct(code,{fromScan:true});return}
+  if(mode==='single'){closeScanner();lastCode='';openProduct(code,{fromScan:true});return}
   $('#smsg').textContent='Looking up '+code+'…';const p=await getProduct(code);
-  if(!p){$('#smsg').textContent='Not found: '+code;return}
+  if(!p){lastCode='';$('#smsg').textContent=(S.lastErr==='network'?'No connection, try again: ':'Not in database: ')+code;return}
   addHist(p);if(!S.shop.some(x=>x.code===p.code))S.shop.push(p);
   $('#smsg').textContent=`Added ${p.product_name} · ${score(p).total??'no score'}`;$('#scMode').textContent=`Supermarket · ${S.shop.length} scanned`;renderShop();
 }
@@ -516,7 +532,7 @@ $('#cx').onclick=()=>{S.cmp=[];renderTray()};$('#cgo').onclick=openCompare;
 pattern();renderRecent();renderFilters();renderPrefs();
 const h=location.hash.slice(1);if(['search','shop','history','profile'].includes(h))go(h);
 if(location.protocol==='https:'&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
-window.__cl={score,nutri,DEMO,explain};
+window.__cl={score,nutri,DEMO,explain,variants,upcE2A};
 }
 </script>
 </body>
