@@ -1,0 +1,9 @@
+{
+  "name": "Clearlabel food scanner",
+  "short_name": "Clearlabel",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0e3b2c",
+  "theme_color": "#0e3b2c",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
