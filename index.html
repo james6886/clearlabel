@@ -368,7 +368,10 @@ async function search(q){
 async function alternatives(p){
   const cats=(p.categories_tags||[]).filter(c=>c.startsWith('en:'));const cat=cats[cats.length-1];if(!cat)return[];
   let pool=[];
-  if(!p.sample){try{const j=await jget(`${SAL}?q=${encodeURIComponent('categories:"'+cat+'"')}&page_size=60&sort_by=-unique_scans_n&fields=${SF}`,15000);pool=(j.hits||[]).filter(h=>h.code&&h.product_name).map(h=>norm(fromHit(h)))}catch(e){}}
+  if(!p.sample){ /* match the most specific categories together; widen only if too few */
+    for(const k of[3,2,1]){if(cats.length<k&&k>1)continue;const qq=cats.slice(-k).map(t=>'categories:"'+t+'"').join(' AND ');
+      try{const j=await jget(`${SAL}?q=${encodeURIComponent(qq)}&page_size=60&sort_by=-unique_scans_n&fields=${SF}`,15000);
+        pool=(j.hits||[]).filter(h=>h.code&&h.product_name).map(h=>norm(fromHit(h)));if(pool.length>=12)break}catch(e){break}}}
   if(!pool.length)pool=DEMO.filter(x=>x.categories_tags.includes(cat));
   const me=score(p).total??-1;
   return pool.filter(x=>x.code!==p.code).map(x=>({p:x,s:score(x).total})).filter(x=>x.s!=null&&x.s>me).sort((a,b)=>b.s-a.s).slice(0,8);
