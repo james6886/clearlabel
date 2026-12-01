@@ -253,7 +253,7 @@ nav.tabs .mid span.c{width:52px;height:52px;margin-top:-26px;border-radius:50%;b
   <video id="vid" playsinline muted></video>
   <div class="frame"></div>
   <div class="stop"><button id="scClose">Close</button><span id="scMode" style="font-weight:700"></span><label class="btn" style="background:#0008;display:grid;place-items:center;border-radius:99px">Photo<input type="file" accept="image/*" id="scFile" hidden></label></div>
-  <div class="sbot"><div class="smsg" id="smsg">Point the camera at a barcode</div><form class="manual" id="manScan"><input inputmode="numeric" id="manScanIn" placeholder="Type the barcode instead" aria-label="Barcode number"><button>Go</button></form></div>
+  <div class="sbot"><div class="smsg" id="smsg">Hold the barcode flat inside the box</div><form class="manual" id="manScan"><input inputmode="numeric" id="manScanIn" placeholder="Type the barcode instead" aria-label="Barcode number"><button>Go</button></form></div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -461,20 +461,75 @@ function renderShop(){
   <div style="margin-top:10px">${r.map((p,i)=>`<div class="rank" data-code="${esc(p.code)}" role="button" tabindex="0"><span class="n">${i+1}</span>${thumb(p)}<div class="nm">${esc(p.product_name)}</div>${pill(score(p).total)}</div>`).join('')}</div>`;
 }
 
-/* ---------- scanner ---------- */
-let stream=null,loop=0,mode='single',lastCode='',lastAt=0,zx=null;
-const hasBD='BarcodeDetector' in window;
-function loadZX(){return new Promise((res,rej)=>{if(window.ZXing)return res();const s=document.createElement('script');s.src='https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js';s.onload=res;s.onerror=rej;document.head.appendChild(s)})}
+/* ---------- scanner: built-in EAN-13 / UPC-A / EAN-8 / UPC-E decoder ---------- */
+const LC=['3211','2221','2122','1411','1132','1231','1114','1312','1213','3112'].map(x=>[...x].map(Number));
+const GC=LC.map(p=>[...p].reverse());
+const PAR=['LLLLLL','LLGLGG','LLGGLG','LLGGGL','LGLLGG','LGGLLG','LGGGLL','LGLGLG','LGLGGL','LGGLGL'];
+const UPCE=['GGGLLL','GGLGLL','GGLLGL','GGLLLG','GLGGLL','GLLGGL','GLLLGG','GLGLGL','GLGLLG','GLLGLG'];
+const ean13ok=c=>chk(c.slice(0,12))===c[12];
+function digit(w,set){const s=w[0]+w[1]+w[2]+w[3];let best=-1,be=9,second=9;for(let d=0;d<10;d++){const p=set[d];let e=0;for(let i=0;i<4;i++)e+=Math.abs(w[i]/s*7-p[i]);if(e<be){second=be;be=e;best=d}else if(e<second)second=e}return be<1.1&&second-be>0.25?best:-1}
+function digitLG(w){const l=digit(w,LC),g=digit(w,GC);if(l>=0)return[l,'L'];if(g>=0)return[g,'G'];return null}
+const guard=(r,i,n,m)=>{for(let k=0;k<n;k++){const x=r[i+k]/m;if(x<.45||x>1.8)return false}return true};
+function decodeRuns(r){ /* r: run widths, r[0] is a bar */
+  for(let i=0;i+33<=r.length;i+=2){
+    if(i+59<=r.length){let t=0;for(let k=0;k<59;k++)t+=r[i+k];const m=t/95;
+      if(guard(r,i,3,m)&&guard(r,i+27,5,m)&&guard(r,i+56,3,m)){let par='',d='',ok=true;
+        for(let k=0;k<6&&ok;k++){const x=digitLG(r.slice(i+3+k*4,i+7+k*4));if(!x)ok=false;else{d+=x[0];par+=x[1]}}
+        for(let k=0;k<6&&ok;k++){const x=digit(r.slice(i+32+k*4,i+36+k*4),LC);if(x<0)ok=false;else d+=x}
+        const f=PAR.indexOf(par);if(ok&&f>=0&&ean13ok(f+d))return f+d}}
+    if(i+43<=r.length){let t=0;for(let k=0;k<43;k++)t+=r[i+k];const m=t/67;
+      if(guard(r,i,3,m)&&guard(r,i+19,5,m)&&guard(r,i+40,3,m)){let d='',ok=true;
+        for(let k=0;k<4&&ok;k++){const x=digit(r.slice(i+3+k*4,i+7+k*4),LC);x<0?ok=false:d+=x}
+        for(let k=0;k<4&&ok;k++){const x=digit(r.slice(i+24+k*4,i+28+k*4),LC);x<0?ok=false:d+=x}
+        if(ok&&chk(d.slice(0,7))===d[7])return d}}
+    {let t=0;for(let k=0;k<33;k++)t+=r[i+k];const m=t/51;
+      if(guard(r,i,3,m)&&guard(r,i+27,6,m)&&(i+33>=r.length||r[i+33]>m*3)){let d='',par='',ok=true;
+        for(let k=0;k<6&&ok;k++){const x=digitLG(r.slice(i+3+k*4,i+7+k*4));if(!x)ok=false;else{d+=x[0];par+=x[1]}}
+        if(ok)for(const ns of[0,1]){const tb=ns?UPCE.map(p=>p.replace(/[LG]/g,c=>c==='L'?'G':'L')):UPCE;const c=tb.indexOf(par);
+          if(c>=0){const code=ns+d+c,a=upcE2A(code);if(a&&chk(a.slice(0,11))===a[11])return code}}}}
+  }
+  return null}
+function runsOf(row){ /* adaptive threshold -> run widths starting at first bar */
+  const n=row.length,W=Math.max(16,n>>4),pre=new Float32Array(n+1);for(let i=0;i<n;i++)pre[i+1]=pre[i]+row[i];
+  let mn=255,mx=0;for(const v of row){if(v<mn)mn=v;if(v>mx)mx=v}if(mx-mn<40)return[];
+  const runs=[];let cur=null,len=0;
+  for(let i=0;i<n;i++){const a=Math.max(0,i-W),b=Math.min(n,i+W),t=Math.min((pre[b]-pre[a])/(b-a),(mn+mx)/2+ (mx-mn)*.15);
+    const dark=row[i]<t;if(cur===null){if(!dark)continue;cur=true;len=0}
+    if(dark===cur)len++;else{runs.push(len);cur=dark;len=1}}
+  if(len)runs.push(len);return runs}
+function scanCanvas(ctx,w,h,rows){
+  const img=ctx.getImageData(0,0,w,h).data,hits={};if(!scanCanvas.b||scanCanvas.b.length!==w)scanCanvas.b=new Float32Array(w);const row=scanCanvas.b;
+  for(let k=0;k<rows;k++){const y=Math.round(h*(k+.5)/rows);
+    for(let x=0;x<w;x++){const p=(y*w+x)*4;row[x]=img[p]*.3+img[p+1]*.59+img[p+2]*.11}
+    for(let x=1;x<w-1;x++)row[x]=(row[x-1]+row[x]*2+row[x+1])/4;
+    for(const rv of[false,true]){const r=runsOf(rv?row.slice().reverse():row);const c=r.length>=33&&decodeRuns(r);if(c)hits[c]=(hits[c]||0)+1}}
+  return hits}
+let stream=null,timer=0,mode='single',lastCode='',lastAt=0,bd=null,prev='';
+const cv=document.createElement('canvas'),cx2=cv.getContext('2d',{willReadFrequently:true});
+async function makeBD(){try{if(!('BarcodeDetector' in window))return null;const f=await BarcodeDetector.getSupportedFormats();const want=['ean_13','ean_8','upc_a','upc_e'].filter(x=>f.includes(x));return want.length?new BarcodeDetector({formats:want}):null}catch{return null}}
+async function tick(){
+  const v=$('#vid');if(!stream)return;
+  if(v.readyState>=2&&v.videoWidth){
+    let code=null;
+    if(bd){try{const r=await bd.detect(v);if(r[0])code=r[0].rawValue}catch{}}
+    if(!code){ /* crop the on-screen frame area and decode it ourselves */
+      const vw=v.videoWidth,vh=v.videoHeight,cw=Math.min(vw,vh*1.25)*.9,ch=cw*.45,sx=(vw-cw)/2,sy=Math.max(0,vh*.42-ch/2);
+      const W=Math.min(640,Math.round(cw)),H=Math.round(W*.45);cv.width=W;cv.height=H;cx2.drawImage(v,sx,sy,cw,ch,0,0,W,H);
+      const hits=scanCanvas(cx2,W,H,14);let best=null,n=0;for(const[c,k]of Object.entries(hits))if(k>n){best=c;n=k}
+      if(best&&(n>=2||best===prev))code=best;prev=best||''}
+    if(code){found(code);if(mode==='single')return}
+  }
+  timer=setTimeout(tick,110)}
 async function openScanner(m){
-  mode=m;$('#scanner').classList.add('on');$('#scMode').textContent=m==='shop'?`Supermarket · ${S.shop.length} scanned`:'';$('#smsg').textContent='Starting camera…';
+  mode=m;prev='';$('#scanner').classList.add('on');$('#scMode').textContent=m==='shop'?`Supermarket · ${S.shop.length} scanned`:'';$('#smsg').textContent='Starting camera…';
   try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
-    const v=$('#vid');v.srcObject=stream;await v.play();$('#smsg').textContent='Point the camera at a barcode';
-    if(hasBD){const det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e']});const tick=async()=>{if(!stream)return;try{const c=await det.detect(v);if(c[0])found(c[0].rawValue)}catch{}loop=requestAnimationFrame(tick)};tick()}
-    else{await loadZX();zx=new ZXing.BrowserMultiFormatReader();zx.decodeFromVideoElementContinuously(v,r=>{if(r)found(r.getText())})}
-  }catch(e){$('#smsg').textContent='Camera unavailable here. Type the barcode or use a photo.'}
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+    const tr=stream.getVideoTracks()[0];try{const caps=tr.getCapabilities?.()||{};if(caps.focusMode?.includes('continuous'))await tr.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch{}
+    const v=$('#vid');v.srcObject=stream;v.setAttribute('playsinline','');v.muted=true;await v.play();
+    bd=await makeBD();$('#smsg').textContent='Hold the barcode flat inside the box';tick();
+  }catch(e){$('#smsg').textContent=e&&e.name==='NotAllowedError'?'Camera blocked. Allow camera access in your browser settings, or type the barcode.':'Camera unavailable here. Type the barcode or use a photo.'}
 }
-function closeScanner(){cancelAnimationFrame(loop);if(zx){try{zx.reset()}catch{}zx=null}if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('#scanner').classList.remove('on')}
+function closeScanner(){clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('#vid').srcObject=null;cv.width=cv.height=1;$('#scanner').classList.remove('on')}
 async function found(code){
   const now=Date.now();if(code===lastCode&&now-lastAt<2500)return;lastCode=code;lastAt=now;
   try{navigator.vibrate&&navigator.vibrate(60)}catch{}
@@ -486,12 +541,14 @@ async function found(code){
 }
 async function fromPhoto(f){
   if(!f)return;$('#smsg').textContent='Reading photo…';
-  try{const bmp=await createImageBitmap(f);let code=null;
-    if(hasBD){const r=await new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e']}).detect(bmp);code=r[0]?.rawValue}
-    else{await loadZX();const url=URL.createObjectURL(f);const r=await new ZXing.BrowserMultiFormatReader().decodeFromImageUrl(url).catch(()=>null);URL.revokeObjectURL(url);code=r?.getText()}
-    code?found(code):($('#smsg').textContent='No barcode found in that photo.')}catch{$('#smsg').textContent='No barcode found in that photo.'}
+  let bmp;try{bmp=await createImageBitmap(f,{resizeWidth:1400,resizeQuality:'medium'}).catch(()=>createImageBitmap(f));let code=null;const b2=await makeBD();
+    if(b2){try{const r=await b2.detect(bmp);code=r[0]?.rawValue}catch{}}
+    if(!code)for(const rot of[0,90]){const W=1000,sc=W/(rot?bmp.height:bmp.width),H=Math.round((rot?bmp.width:bmp.height)*sc);cv.width=W;cv.height=H;
+      cx2.save();if(rot){cx2.translate(W,0);cx2.rotate(Math.PI/2)}cx2.drawImage(bmp,0,0,bmp.width*sc,bmp.height*sc);cx2.restore();
+      const hits=scanCanvas(cx2,W,H,60);const best=Object.entries(hits).sort((a,b)=>b[1]-a[1])[0];if(best){code=best[0];break}}
+    bmp.close?.();bmp=null;cv.width=cv.height=1;code?found(code):($('#smsg').textContent='No barcode found. Try a sharper, closer photo.')}catch{bmp?.close?.();$('#smsg').textContent='No barcode found in that photo.'}
+  $('#scFile').value='';
 }
-
 /* ---------- daily pattern on the hero ---------- */
 function pattern(){
   const d=new Date(),day=Math.floor(d/864e5),pals=['#ffd166','#ff8fab','#9bf6ff','#caffbf','#ffadad','#bdb2ff','#fdffb6'],c=pals[day%7];
@@ -520,7 +577,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeSheet();closeS
 $('#bigScan').onclick=()=>openScanner('single');$('#navScan').onclick=()=>openScanner('single');
 $('#shopScan').onclick=()=>openScanner('shop');
 $('#shopClear').onclick=()=>{S.shop=[];renderShop()};
-$('#scClose').onclick=closeScanner;$('#scFile').onchange=e=>fromPhoto(e.target.files[0]);
+$('#scClose').onclick=closeScanner;document.addEventListener('visibilitychange',()=>{if(document.hidden)closeScanner()});$('#scFile').onchange=e=>fromPhoto(e.target.files[0]);
 $('#manHome').onsubmit=e=>{e.preventDefault();const v=$('#manHomeIn').value.trim();if(v){openProduct(v);$('#manHomeIn').value=''}};
 $('#manScan').onsubmit=e=>{e.preventDefault();const v=$('#manScanIn').value.trim();if(v){$('#manScanIn').value='';found(v)}};
 $('#sForm').onsubmit=async e=>{e.preventDefault();const q=$('#sIn').value.trim();if(!q)return;$('#sIn').blur();$('#sRes').innerHTML='<div class="spin"></div>';lastRes=await search(q);renderRes()};
@@ -532,7 +589,7 @@ $('#cx').onclick=()=>{S.cmp=[];renderTray()};$('#cgo').onclick=openCompare;
 pattern();renderRecent();renderFilters();renderPrefs();
 const h=location.hash.slice(1);if(['search','shop','history','profile'].includes(h))go(h);
 if(location.protocol==='https:'&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
-window.__cl={score,nutri,DEMO,explain,variants,upcE2A};
+window.__cl={score,nutri,DEMO,explain,variants,upcE2A,decodeRuns,scanCanvas};
 }
 </script>
 </body>
