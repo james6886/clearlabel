@@ -284,7 +284,7 @@ function nutri(p){
   let en=num('energy-kj_100g')??(num('energy-kcal_100g')!=null?num('energy-kcal_100g')*4.184:num('energy_100g'));
   const su=num('sugars_100g'),sf=num('saturated-fat_100g'),salt=num('salt_100g'),fi=num('fiber_100g')??0,pr=num('proteins_100g')??0;
   const fv=num('fruits-vegetables-nuts-estimate-from-ingredients_100g')??0,fat=num('fat_100g');
-  if(en==null||su==null||(sf==null&&fat==null)||salt==null)return null;
+  if(en==null||su==null||(sf==null&&fat==null)||salt==null)return typeof p.nutriscore_score==='number'?{raw:p.nutriscore_score,lite:true}:null;
   const na=salt*400,sfv=sf??fat*.35;
   const bev=(p.categories_tags||[]).some(c=>/beverages|drinks|sodas/.test(c))&&!(p.categories_tags||[]).some(c=>/waters$|milk|yogurt/.test(c));
   const neg=bev?pts(en,[30,60,90,120,150,180,210,240,270])+pts(su,[1.5,3,4.5,6,7.5,9,10.5,12,13.5])+pts(sfv,TH.sf)+pts(na,TH.na):pts(en,TH.en)+pts(su,TH.su)+pts(sfv,TH.sf)+pts(na,TH.na);
@@ -334,7 +334,9 @@ mk('2000000000097','Smoked ham slices','Sample Deli','hams',N_(460,1,1.2,2.3,0,1
 mk('2000000000103','Cola soft drink','Sample Drinks','sodas',N_(180,10.6,0,0,0,0,0),['e150d','e338'],[],['en:vegan'],[],'Carbonated water, sugar, colour (caramel E150d), acid (phosphoric acid), flavourings, caffeine.')];
 
 /* ---------- data access ---------- */
-const norm=p=>p&&(p.code&&(S.cache[p.code]=p),p);
+const norm=p=>{if(p&&p.code&&(!p.partial||!S.cache[p.code]))S.cache[p.code]=p;return p};
+const SAL='https://search.openfoodfacts.org/search',SF='code,product_name,brands,categories,labels,additives,allergens,ingredients_analysis_tags,nutriscore_score,image_front_small_url';
+const fromHit=h=>({code:h.code,product_name:h.product_name,brands:(Array.isArray(h.brands)?h.brands:[h.brands]).filter(Boolean).map(b=>String(b).replace(/^[a-z]{2}:/,'')).join(', '),image_front_small_url:h.image_front_small_url,categories_tags:h.categories||[],labels_tags:h.labels||[],additives_tags:h.additives||[],allergens_tags:h.allergens||[],ingredients_analysis_tags:h.ingredients_analysis_tags||[],nutriscore_score:h.nutriscore_score,nutriments:{},partial:true});
 async function jget(u,ms=9000){const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{const r=await fetch(u,{signal:c.signal});if(!r.ok)throw new Error('http '+r.status);return await r.json()}finally{clearTimeout(t)}}
 function goOffline(){S.offline=true;$('#offline').classList.add('on')}
 function goOnline(){S.offline=false;$('#offline').classList.remove('on')}
@@ -348,7 +350,7 @@ function variants(code){const v=[code];const add=x=>{if(x&&!v.includes(x))v.push
   if(code.length<13&&code.length>8)add(code.padStart(13,'0'));return v}
 async function getProduct(code){
   code=String(code).replace(/\D/g,'');S.lastErr=null;if(!code)return null;
-  if(S.cache[code])return S.cache[code];
+  if(S.cache[code]&&!S.cache[code].partial)return S.cache[code];
   const d=DEMO.find(x=>x.code===code);if(d)return norm(d);
   let fails=0,tries=0;
   for(const v of variants(code)){
@@ -360,13 +362,13 @@ async function getProduct(code){
   S.lastErr=fails===tries?'network':'missing';if(S.lastErr==='network')goOffline();return null;
 }
 async function search(q){
-  try{const j=await jget(`${API}/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=30&fields=${FIELDS}`,15000);goOnline();return(j.products||[]).filter(p=>p.code&&p.product_name).map(norm)}catch(e){goOffline()}
+  try{const j=await jget(`${SAL}?q=${encodeURIComponent(q)}&page_size=40&fields=${SF}`,15000);goOnline();return(j.hits||[]).filter(h=>h.code&&h.product_name).map(h=>norm(fromHit(h)))}catch(e){goOffline()}
   const t=q.toLowerCase().split(/\s+/);return DEMO.filter(p=>t.every(w=>(p.product_name+' '+p.brands+' '+p.categories_tags).toLowerCase().includes(w)));
 }
 async function alternatives(p){
   const cats=(p.categories_tags||[]).filter(c=>c.startsWith('en:'));const cat=cats[cats.length-1];if(!cat)return[];
   let pool=[];
-  if(!p.sample){try{const j=await jget(`${API}/api/v2/search?categories_tags=${encodeURIComponent(cat)}&fields=${FIELDS}&page_size=40&sort_by=popularity_key`,15000);pool=(j.products||[]).filter(x=>x.code&&x.product_name).map(norm)}catch(e){}}
+  if(!p.sample){try{const j=await jget(`${SAL}?q=${encodeURIComponent('categories:"'+cat+'"')}&page_size=60&sort_by=-unique_scans_n&fields=${SF}`,15000);pool=(j.hits||[]).filter(h=>h.code&&h.product_name).map(h=>norm(fromHit(h)))}catch(e){}}
   if(!pool.length)pool=DEMO.filter(x=>x.categories_tags.includes(cat));
   const me=score(p).total??-1;
   return pool.filter(x=>x.code!==p.code).map(x=>({p:x,s:score(x).total})).filter(x=>x.s!=null&&x.s>me).sort((a,b)=>b.s-a.s).slice(0,8);
@@ -393,7 +395,7 @@ async function openProduct(code,{fromScan}={}){
   const p=await getProduct(code);
   if(!p){const net=S.lastErr==='network';b.innerHTML=`<h2 style="margin-top:20px">${net?'Couldn\'t reach the database':'Product not found'}</h2><p style="color:var(--mute)">${net?`The lookup for barcode <b>${esc(code)}</b> timed out or was blocked. Check your connection and try again.`:`Barcode <b>${esc(code)}</b> isn't in Open Food Facts yet. Try searching by name, or add it at <a href="https://world.openfoodfacts.org" style="color:inherit">openfoodfacts.org</a>.`}</p><div class="row"><button class="btn ghost" data-x style="flex:1">Close</button><button class="btn" id="retry" style="flex:1">${net?'Try again':'Search by name'}</button></div>`;
     $('#retry').onclick=()=>{if(net)openProduct(code);else{closeSheet();go('search')}};return}
-  addHist(p);
+  addHist(p);try{sessionStorage.removeItem('cl_pending')}catch{}
   const sc=score(p),b2=band(sc.total),fl=flags(p),saved=S.saved.some(x=>x.code===p.code);
   const tierC={high:'var(--pr)',mod:'var(--md)',low:'var(--gd)',none:'var(--ex)'},tierW={high:'High risk',mod:'Moderate',low:'Limited',none:'No risk'};
   b.innerHTML=`
@@ -404,7 +406,7 @@ async function openProduct(code,{fromScan}={}){
   </div></div>
   ${sc.capped?'<p class="note" style="margin-top:10px">Capped at 49 because it contains a high-risk additive.</p>':''}
   ${fl.length?`<div class="sec"><h3>Your preferences</h3></div><div class="flags">${fl.map(f=>`<span class="flag ${f.ok===false?'no':'ok'}">${f.ok===false?'✕':f.ok==null?'?':'✓'} ${esc(f.l)}</span>`).join('')}</div>`:''}
-  ${sc.N?`<div class="sec"><h3>Nutrition facts</h3><small>per 100 g</small></div><div class="facts">${factRows(sc.N)}</div>`:''}
+  ${sc.N&&!sc.N.lite?`<div class="sec"><h3>Nutrition facts</h3><small>per 100 g</small></div><div class="facts">${factRows(sc.N)}</div>`:''}
   <div class="sec"><h3>Additives</h3><small>${sc.adds.length||'none'}</small></div>
   ${sc.adds.length?`<div class="facts" style="border-top-width:1px">${sc.adds.map(a=>`<div class="fact"><span class="dot" style="background:${tierC[a.tier]};margin:auto"></span><div>${esc(a.code)}<div class="s">${esc(a.name)}</div></div><span class="tag" style="background:color-mix(in srgb,${tierC[a.tier]} 18%,transparent);color:${tierC[a.tier]}">${tierW[a.tier]}</span></div>`).join('')}</div>`:'<div class="flag ok" style="display:inline-flex">✓ No additives listed</div>'}
   ${p.ingredients_text?`<div class="sec"><h3>Ingredients</h3></div><div class="ing">${esc(p.ingredients_text)}</div>`:''}
@@ -445,7 +447,7 @@ function renderRes(){const r=lastRes.filter(p=>[...af].every(k=>FIL.find(f=>f[0]
 function explain(best,rest){
   const sb=score(best),out=[];if(!rest.length)return'Scan another option to compare against.';
   const avg=k=>{const v=rest.map(p=>score(p).N?.[k]).filter(x=>x!=null);return v.length?v.reduce((a,b)=>a+b,0)/v.length:null};
-  if(sb.N){const s=avg('su');if(s!=null&&sb.N.su<s-1)out.push(`less sugar (${sb.N.su.toFixed(1)} g vs ${s.toFixed(1)} g average)`);
+  if(sb.N&&!sb.N.lite){const s=avg('su');if(s!=null&&sb.N.su<s-1)out.push(`less sugar (${sb.N.su.toFixed(1)} g vs ${s.toFixed(1)} g average)`);
     const sf=avg('sf');if(sf!=null&&sb.N.sf<sf-.5)out.push(`less saturated fat (${sb.N.sf.toFixed(1)} g vs ${sf.toFixed(1)} g)`);
     const pr=avg('pr');if(pr!=null&&sb.N.pr>pr+2)out.push(`more protein (${sb.N.pr.toFixed(1)} g vs ${pr.toFixed(1)} g)`);
     const sa=avg('salt');if(sa!=null&&sb.N.salt<sa-.2)out.push(`less salt`)}
@@ -467,7 +469,7 @@ const GC=LC.map(p=>[...p].reverse());
 const PAR=['LLLLLL','LLGLGG','LLGGLG','LLGGGL','LGLLGG','LGGLLG','LGGGLL','LGLGLG','LGLGGL','LGGLGL'];
 const UPCE=['GGGLLL','GGLGLL','GGLLGL','GGLLLG','GLGGLL','GLLGGL','GLLLGG','GLGLGL','GLGLLG','GLLGLG'];
 const ean13ok=c=>chk(c.slice(0,12))===c[12];
-function digit(w,set){const s=w[0]+w[1]+w[2]+w[3];let best=-1,be=9,second=9;for(let d=0;d<10;d++){const p=set[d];let e=0;for(let i=0;i<4;i++)e+=Math.abs(w[i]/s*7-p[i]);if(e<be){second=be;be=e;best=d}else if(e<second)second=e}return be<1.1&&second-be>0.25?best:-1}
+function digit(w,set){const s=w[0]+w[1]+w[2]+w[3];let best=-1,be=9,second=9;for(let d=0;d<10;d++){const p=set[d];let e=0;for(let i=0;i<4;i++)e+=Math.abs(w[i]/s*7-p[i]);if(e<be){second=be;be=e;best=d}else if(e<second)second=e}return be<1.15&&second-be>0.18?best:-1}
 function digitLG(w){const l=digit(w,LC),g=digit(w,GC);if(l>=0)return[l,'L'];if(g>=0)return[g,'G'];return null}
 const guard=(r,i,n,m)=>{for(let k=0;k<n;k++){const x=r[i+k]/m;if(x<.45||x>1.8)return false}return true};
 function decodeRuns(r){ /* r: run widths, r[0] is a bar */
@@ -489,22 +491,21 @@ function decodeRuns(r){ /* r: run widths, r[0] is a bar */
           if(c>=0){const code=ns+d+c,a=upcE2A(code);if(a&&chk(a.slice(0,11))===a[11])return code}}}}
   }
   return null}
-function runsOf(row){ /* adaptive threshold -> run widths starting at first bar */
-  const n=row.length,W=Math.max(16,n>>4),pre=new Float32Array(n+1);for(let i=0;i<n;i++)pre[i+1]=pre[i]+row[i];
-  let mn=255,mx=0;for(const v of row){if(v<mn)mn=v;if(v>mx)mx=v}if(mx-mn<40)return[];
-  const runs=[];let cur=null,len=0;
-  for(let i=0;i<n;i++){const a=Math.max(0,i-W),b=Math.min(n,i+W),t=Math.min((pre[b]-pre[a])/(b-a),(mn+mx)/2+ (mx-mn)*.15);
-    const dark=row[i]<t;if(cur===null){if(!dark)continue;cur=true;len=0}
-    if(dark===cur)len++;else{runs.push(len);cur=dark;len=1}}
-  if(len)runs.push(len);return runs}
+function runsOf(row,mode){ /* threshold -> sub-pixel run widths, starting at the first bar */
+  const n=row.length,W=Math.max(12,n>>5),pre=runsOf.p&&runsOf.p.length===n+1?runsOf.p:(runsOf.p=new Float32Array(n+1));for(let i=0;i<n;i++)pre[i+1]=pre[i]+row[i];
+  let mn=255,mx=0;for(let i=0;i<n;i++){const v=row[i];if(v<mn)mn=v;if(v>mx)mx=v}if(mx-mn<30)return[];
+  const mid=(mn+mx)/2,th=i=>{if(mode)return mid;const a=Math.max(0,i-W),b=Math.min(n,i+W);return Math.min((pre[b]-pre[a])/(b-a),mid+(mx-mn)*.18)};
+  const edges=[];let pd=row[0]-th(0);
+  for(let i=1;i<n;i++){const d=row[i]-th(i);if((d<0)!==(pd<0)){if(edges.length||d<0)edges.push(i-1+pd/(pd-d))}pd=d}
+  const r=[];for(let i=1;i<edges.length;i++)r.push(edges[i]-edges[i-1]);return r}
 function scanCanvas(ctx,w,h,rows){
   const img=ctx.getImageData(0,0,w,h).data,hits={};if(!scanCanvas.b||scanCanvas.b.length!==w)scanCanvas.b=new Float32Array(w);const row=scanCanvas.b;
   for(let k=0;k<rows;k++){const y=Math.round(h*(k+.5)/rows);
     for(let x=0;x<w;x++){const p=(y*w+x)*4;row[x]=img[p]*.3+img[p+1]*.59+img[p+2]*.11}
     for(let x=1;x<w-1;x++)row[x]=(row[x-1]+row[x]*2+row[x+1])/4;
-    for(const rv of[false,true]){const r=runsOf(rv?row.slice().reverse():row);const c=r.length>=33&&decodeRuns(r);if(c)hits[c]=(hits[c]||0)+1}}
+    for(const md of[0,1])for(const rv of[false,true]){const r=runsOf(rv?row.slice().reverse():row,md);const c=r.length>=33&&decodeRuns(r);if(c){hits[c]=(hits[c]||0)+1;break}}}
   return hits}
-let stream=null,timer=0,mode='single',lastCode='',lastAt=0,bd=null,prev='';
+let scanStart=0,stream=null,timer=0,mode='single',lastCode='',lastAt=0,bd=null,prev='';
 const cv=document.createElement('canvas'),cx2=cv.getContext('2d',{willReadFrequently:true});
 async function makeBD(){try{if(!('BarcodeDetector' in window))return null;const f=await BarcodeDetector.getSupportedFormats();const want=['ean_13','ean_8','upc_a','upc_e'].filter(x=>f.includes(x));return want.length?new BarcodeDetector({formats:want}):null}catch{return null}}
 async function tick(){
@@ -513,11 +514,12 @@ async function tick(){
     let code=null;
     if(bd){try{const r=await bd.detect(v);if(r[0])code=r[0].rawValue}catch{}}
     if(!code){ /* crop the on-screen frame area and decode it ourselves */
-      const vw=v.videoWidth,vh=v.videoHeight,cw=Math.min(vw,vh*1.25)*.9,ch=cw*.45,sx=(vw-cw)/2,sy=Math.max(0,vh*.42-ch/2);
-      const W=Math.min(640,Math.round(cw)),H=Math.round(W*.45);cv.width=W;cv.height=H;cx2.drawImage(v,sx,sy,cw,ch,0,0,W,H);
-      const hits=scanCanvas(cx2,W,H,14);let best=null,n=0;for(const[c,k]of Object.entries(hits))if(k>n){best=c;n=k}
+      const vw=v.videoWidth,vh=v.videoHeight,cw=Math.min(vw,vh*1.4)*.96,ch=Math.min(vh,cw*.6),sx=(vw-cw)/2,sy=Math.max(0,Math.min(vh-ch,vh*.42-ch/2));
+      const W=Math.min(1100,Math.round(cw)),H=Math.round(W*ch/cw);if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}cx2.drawImage(v,sx,sy,cw,ch,0,0,W,H);
+      const hits=scanCanvas(cx2,W,H,26);let best=null,n=0;for(const[c,k]of Object.entries(hits))if(k>n){best=c;n=k}
       if(best&&(n>=2||best===prev))code=best;prev=best||''}
     if(code){found(code);if(mode==='single')return}
+    else if(mode==='single'&&Date.now()-scanStart>5000)$('#smsg').textContent='Move a little closer and hold steady, or tap Photo';
   }
   timer=setTimeout(tick,110)}
 async function openScanner(m){
@@ -526,14 +528,14 @@ async function openScanner(m){
     stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
     const tr=stream.getVideoTracks()[0];try{const caps=tr.getCapabilities?.()||{};if(caps.focusMode?.includes('continuous'))await tr.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch{}
     const v=$('#vid');v.srcObject=stream;v.setAttribute('playsinline','');v.muted=true;await v.play();
-    bd=await makeBD();$('#smsg').textContent='Hold the barcode flat inside the box';tick();
+    bd=await makeBD();$('#smsg').textContent='Hold the barcode flat inside the box';scanStart=Date.now();tick();
   }catch(e){$('#smsg').textContent=e&&e.name==='NotAllowedError'?'Camera blocked. Allow camera access in your browser settings, or type the barcode.':'Camera unavailable here. Type the barcode or use a photo.'}
 }
 function closeScanner(){clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('#vid').srcObject=null;cv.width=cv.height=1;$('#scanner').classList.remove('on')}
 async function found(code){
   const now=Date.now();if(code===lastCode&&now-lastAt<2500)return;lastCode=code;lastAt=now;
   try{navigator.vibrate&&navigator.vibrate(60)}catch{}
-  if(mode==='single'){closeScanner();lastCode='';openProduct(code,{fromScan:true});return}
+  if(mode==='single'){try{sessionStorage.setItem('cl_pending',JSON.stringify({code,t:Date.now()}))}catch{}closeScanner();lastCode='';openProduct(code,{fromScan:true});return}
   $('#smsg').textContent='Looking up '+code+'…';const p=await getProduct(code);
   if(!p){lastCode='';$('#smsg').textContent=(S.lastErr==='network'?'No connection, try again: ':'Not in database: ')+code;return}
   addHist(p);if(!S.shop.some(x=>x.code===p.code))S.shop.push(p);
@@ -577,7 +579,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeSheet();closeS
 $('#bigScan').onclick=()=>openScanner('single');$('#navScan').onclick=()=>openScanner('single');
 $('#shopScan').onclick=()=>openScanner('shop');
 $('#shopClear').onclick=()=>{S.shop=[];renderShop()};
-$('#scClose').onclick=closeScanner;document.addEventListener('visibilitychange',()=>{if(document.hidden)closeScanner()});$('#scFile').onchange=e=>fromPhoto(e.target.files[0]);
+$('#scClose').onclick=closeScanner;document.addEventListener('visibilitychange',()=>{if(document.hidden)closeScanner()});$('#scFile').onclick=()=>{clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('#smsg').textContent='Choose or take a photo of the barcode';};$('#scFile').onchange=e=>fromPhoto(e.target.files[0]);
 $('#manHome').onsubmit=e=>{e.preventDefault();const v=$('#manHomeIn').value.trim();if(v){openProduct(v);$('#manHomeIn').value=''}};
 $('#manScan').onsubmit=e=>{e.preventDefault();const v=$('#manScanIn').value.trim();if(v){$('#manScanIn').value='';found(v)}};
 $('#sForm').onsubmit=async e=>{e.preventDefault();const q=$('#sIn').value.trim();if(!q)return;$('#sIn').blur();$('#sRes').innerHTML='<div class="spin"></div>';lastRes=await search(q);renderRes()};
@@ -587,6 +589,7 @@ $('#hClear').onclick=async()=>{if(await confirmDlg('Clear history?','Saved produ
 $('#cx').onclick=()=>{S.cmp=[];renderTray()};$('#cgo').onclick=openCompare;
 
 pattern();renderRecent();renderFilters();renderPrefs();
+try{const pd=JSON.parse(sessionStorage.getItem('cl_pending')||'null');sessionStorage.removeItem('cl_pending');if(pd&&Date.now()-pd.t<90000)setTimeout(()=>openProduct(pd.code),50)}catch{}
 const h=location.hash.slice(1);if(['search','shop','history','profile'].includes(h))go(h);
 if(location.protocol==='https:'&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 window.__cl={score,nutri,DEMO,explain,variants,upcE2A,decodeRuns,scanCanvas};
